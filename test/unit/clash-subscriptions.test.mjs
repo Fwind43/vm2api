@@ -66,6 +66,70 @@ test('parses nodes only; rejects aliases, duplicates, unsafe options and provide
   assert.throws(() => parseClash('x'.repeat(2 * 1024 * 1024 + 1)), /2 MiB/)
 })
 
+test('allows valid ip-version values and skips individual nodes with forbidden or invalid options', () => {
+  const valid = JSON.stringify({
+    proxies: [
+      {
+        name: 'ok-v4',
+        type: 'ss',
+        server: 'a.example.com',
+        port: 443,
+        cipher: 'aes-128-gcm',
+        password: 'x',
+        'ip-version': 'ipv4-prefer',
+      },
+      {
+        name: 'ok-dual',
+        type: 'ss',
+        server: 'b.example.com',
+        port: 443,
+        cipher: 'aes-128-gcm',
+        password: 'x',
+        'ip-version': 'dual',
+      },
+      {
+        name: 'chained',
+        type: 'ss',
+        server: 'c.example.com',
+        port: 443,
+        cipher: 'aes-128-gcm',
+        password: 'x',
+        'dialer-proxy': 'ok-v4',
+      },
+      {
+        name: 'bad-ipver',
+        type: 'ss',
+        server: 'd.example.com',
+        port: 443,
+        cipher: 'aes-128-gcm',
+        password: 'x',
+        'ip-version': 'invalid-mode',
+      },
+    ],
+  })
+  const parsed = parseClash(valid)
+  assert.deepEqual(
+    parsed.proxies.map((p) => [p.name, p['ip-version']]),
+    [
+      ['ok-v4', 'ipv4-prefer'],
+      ['ok-dual', 'dual'],
+    ],
+  )
+  assert.deepEqual(parsed.skipped, [
+    { name: 'chained', reason: 'unsupported_option' },
+    { name: 'bad-ipver', reason: 'unsupported_option' },
+  ])
+  assert.throws(
+    () =>
+      parseClash(
+        JSON.stringify({
+          proxies: [{ name: 'only-bad', type: 'ss', server: 'a.example.com', port: 443, 'dialer-proxy': 'x' }],
+        }),
+      ),
+    /unsupported local-file or chained-proxy options/,
+  )
+})
+
 test('SSRF protection rejects literal private and unusual addresses', async () => {
   for (const addr of [
     '127.0.0.1',

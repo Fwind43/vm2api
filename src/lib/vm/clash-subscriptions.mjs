@@ -73,6 +73,17 @@ const TYPES = new Set([
   'mieru',
   'anytls',
 ])
+const IP_VERSIONS = new Set(['dual', 'ipv4', 'ipv6', 'ipv4-prefer', 'ipv6-prefer'])
+// Never import executable/local-file options or chained references from an untrusted document.
+const FORBIDDEN_NODE_OPTIONS = new Set([
+  'dialer-proxy',
+  'proxy',
+  'interface-name',
+  'routing-mark',
+  'private-key-path',
+  'certificate',
+  'private-key',
+])
 const fail = (message) => {
   throw new Error(message)
 }
@@ -104,29 +115,36 @@ export function parseClash(text) {
     }
     if (typeof p.server !== 'string' || !p.server.trim() || !Number.isInteger(p.port) || p.port < 1 || p.port > 65535)
       fail('Invalid node server or port')
-    // Never import executable/local-file options or chained references from an untrusted document.
-    const forbidden = new Set([
-      'dialer-proxy',
-      'proxy',
-      'interface-name',
-      'routing-mark',
-      'ip-version',
-      'private-key-path',
-      'certificate',
-      'private-key',
-    ])
+    let unsafeOption = false
     const walk = (obj, depth = 0) => {
       if (depth > 20) fail('Node options are too deeply nested')
       if (!obj || typeof obj !== 'object') return
       for (const [key, value] of Object.entries(obj)) {
-        if (forbidden.has(key)) fail('Node contains unsupported local-file or chained-proxy options')
+        if (FORBIDDEN_NODE_OPTIONS.has(key)) {
+          unsafeOption = true
+          return
+        }
+        if (key === 'ip-version' && (typeof value !== 'string' || !IP_VERSIONS.has(value))) {
+          unsafeOption = true
+          return
+        }
         walk(value, depth + 1)
+        if (unsafeOption) return
       }
     }
     walk(p)
+    if (unsafeOption) {
+      skipped.push({ name, reason: 'unsupported_option' })
+      continue
+    }
     proxies.push({ ...p, name })
   }
-  if (!proxies.length) fail('No supported Clash nodes found')
+  if (!proxies.length) {
+    if (skipped.length && skipped.every((s) => s.reason === 'unsupported_option')) {
+      fail('Node contains unsupported local-file or chained-proxy options')
+    }
+    fail('No supported Clash nodes found')
+  }
   return { proxies, skipped }
 }
 
