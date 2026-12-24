@@ -127,7 +127,7 @@ test('invalid_grant slots are not usage-probe targets', () => {
 
 const liveExtra = {
   headers: {
-    '5h': { utilization: 0.2, status: 'allowed', reset: '2026-12-01T16:00:00.000Z' },
+    '5h': { utilization: 0.2, status: 'allowed', reset: new Date(Date.now() + 4 * 3600_000).toISOString() },
   },
 }
 
