@@ -6,10 +6,12 @@ import {
   ArrowUp,
   ArrowUpNarrowWide,
   Search,
+  Trash2,
   X,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -29,6 +31,7 @@ import {
   PROXY_HEALTH_LABEL,
   type ProxyFilter,
   type ProxySortKey,
+  proxyBoundIds,
   proxyInFilter,
 } from './proxy-sort'
 
@@ -79,6 +82,12 @@ export function ProxyList({
   dragVm,
   pending,
   actions,
+  selectedIds,
+  onToggleSelect,
+  onSelectMany,
+  onClearSelection,
+  onBulkDelete,
+  bulkDeleting,
 }: {
   /** 已排序全集，用于筛选计数。 */
   all: VmProxySnap[]
@@ -105,10 +114,31 @@ export function ProxyList({
   dragVm: string
   pending: ProxyRowPending
   actions: ProxyRowActions
+  selectedIds?: Set<string>
+  onToggleSelect?: (id: string) => void
+  onSelectMany?: (ids: string[], selected: boolean) => void
+  onClearSelection?: () => void
+  onBulkDelete?: () => void
+  bulkDeleting?: boolean
 }) {
   const searchRef = useRef<HTMLInputElement>(null)
   const healthFilter = !SEAT_FILTERS.some((f) => f.key === filter)
   const narrowed = !!query || filter !== 'all' || !!regionText
+  const visibleIds = rows
+    .map((p) => p.id)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0)
+  const selectedCount = selectedIds?.size ?? 0
+  const selectedVisibleCount = visibleIds.filter((id) =>
+    selectedIds?.has(id)
+  ).length
+  const allVisibleSelected =
+    visibleIds.length > 0 && selectedVisibleCount === visibleIds.length
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected
+  const selectedBoundCount = selectedCount
+    ? all.filter(
+        (p) => !!p.id && selectedIds?.has(p.id) && proxyBoundIds(p).length > 0
+      ).length
+    : 0
 
   // `/` 聚焦搜索，和日志页、命令面板的习惯一致；输入框里按 `/` 不拦截。
   useEffect(() => {
@@ -240,6 +270,62 @@ export function ProxyList({
         </div>
       </div>
 
+      {selectedCount > 0 && onBulkDelete ? (
+        <div
+          role='region'
+          aria-label='批量操作'
+          className='flex flex-wrap items-center justify-between gap-2 border-b bg-primary/5 px-4 py-2 text-xs'
+        >
+          <div className='flex flex-wrap items-center gap-2'>
+            <span className='font-medium text-foreground'>
+              已选 {selectedCount} 个代理
+            </span>
+            {selectedBoundCount > 0 ? (
+              <span className='text-muted-foreground'>
+                （其中 {selectedBoundCount} 个已绑定 VM）
+              </span>
+            ) : null}
+          </div>
+          <div className='flex flex-wrap items-center gap-1.5'>
+            {onSelectMany && visibleIds.length > 0 && !allVisibleSelected ? (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-7 px-2 text-xs'
+                onClick={() => onSelectMany(visibleIds, true)}
+                disabled={bulkDeleting}
+              >
+                全选当前筛选 ({visibleIds.length})
+              </Button>
+            ) : null}
+            {onClearSelection ? (
+              <Button
+                type='button'
+                variant='ghost'
+                size='sm'
+                className='h-7 px-2 text-xs'
+                onClick={onClearSelection}
+                disabled={bulkDeleting}
+              >
+                清空选择
+              </Button>
+            ) : null}
+            <Button
+              type='button'
+              variant='destructive'
+              size='sm'
+              className='h-7 px-2.5 text-xs'
+              onClick={onBulkDelete}
+              disabled={bulkDeleting}
+            >
+              <Trash2 aria-hidden='true' className='size-3.5' />
+              {bulkDeleting ? '正在删除…' : `批量删除 (${selectedCount})`}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       {rows.length ? (
         <>
           <div
@@ -249,7 +335,30 @@ export function ProxyList({
             )}
           >
             {COLUMNS.map((c) =>
-              c.sort ? (
+              c.sort === 'host' && onSelectMany ? (
+                <div key={c.label} className='flex items-center gap-2'>
+                  <Checkbox
+                    checked={
+                      allVisibleSelected
+                        ? true
+                        : someVisibleSelected
+                          ? 'indeterminate'
+                          : false
+                    }
+                    onCheckedChange={(checked) =>
+                      onSelectMany(visibleIds, checked === true)
+                    }
+                    aria-label='全选当前列表'
+                  />
+                  <SortHeader
+                    label={c.label}
+                    active={sortKey === c.sort}
+                    dir={sortDir}
+                    className='ms-1'
+                    onClick={() => onSort(c.sort as ProxySortKey)}
+                  />
+                </div>
+              ) : c.sort ? (
                 <SortHeader
                   key={c.label}
                   label={c.label}
@@ -282,6 +391,8 @@ export function ProxyList({
                 dragVm={dragVm}
                 pending={pending}
                 actions={actions}
+                selected={!!p.id && !!selectedIds?.has(p.id)}
+                onToggleSelect={onToggleSelect}
               />
             ))}
           </ul>

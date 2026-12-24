@@ -210,6 +210,7 @@ function userProxyPathAllowed(method, path) {
   if (path === '/api/panel/proxies/clash') return false
   if (path === '/api/panel/proxies' && (method === 'GET' || method === 'POST')) return true
   if (path === '/api/panel/proxies/import' && method === 'POST') return true
+  if (path === '/api/panel/proxies/bulk-delete' && method === 'POST') return true
   if (path === '/api/panel/proxies/config') return method === 'GET'
   if (path === '/api/panel/proxies/probe') return false
   if (/^\/api\/panel\/proxies\/[^/]+$/.test(path))

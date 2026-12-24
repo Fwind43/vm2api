@@ -5651,17 +5651,42 @@ export function createPanelHandler(ctx) {
           try {
             const body = await readBody(req, 3 * 1024 * 1024)
             const action = body.action || 'import'
-            if (!['import', 'refresh', 'configure'].includes(action))
+            if (!['preview', 'import', 'refresh', 'configure', 'nodes', 'select', 'delete'].includes(action))
               return json(res, 400, { ok: false, error: { message: 'Unknown Clash action' } })
             const result =
-              action === 'refresh'
-                ? await manager.refresh(body.source_id)
-                : action === 'configure'
-                  ? manager.configure(body)
-                  : await manager.import(body)
+              action === 'preview'
+                ? await manager.preview(body)
+                : action === 'refresh'
+                  ? await manager.refresh(body.source_id)
+                  : action === 'configure'
+                    ? manager.configure(body)
+                    : action === 'nodes'
+                      ? await manager.getNodes(body.source_id, { refresh: body.refresh === true })
+                      : action === 'select'
+                        ? await manager.selectNodes(body)
+                        : action === 'delete'
+                          ? await manager.deleteSource(body.source_id, { force: body.force === true })
+                          : await manager.import(body)
+            if (Array.isArray(result?.removed_proxies) && result.removed_proxies.length) {
+              for (const rp of result.removed_proxies) {
+                for (const unboundId of rp.bound_vm_ids || []) {
+                  bindVmProxy(cfg.paths.project, unboundId, null)
+                  markUnschedulable(cfg.paths.project, unboundId, 'proxy_required')
+                }
+                if (egressEnabled() && rp.id) stopProxyEgress(cfg.paths.project, rp.id)
+              }
+            }
             return json(res, 200, { ok: true, ...result })
           } catch (error) {
-            return json(res, 400, { ok: false, error: { code: 'clash_import_failed', message: error.message } })
+            const status = error?.code === 'clash_bound_nodes' ? 409 : 400
+            return json(res, status, {
+              ok: false,
+              error: {
+                code: error?.code || 'clash_import_failed',
+                message: error.message,
+                ...(error?.details ? { details: error.details } : {}),
+              },
+            })
           }
         }
         return json(res, 405, { ok: false, error: { message: 'Method not allowed' } })
@@ -6005,10 +6030,85 @@ export function createPanelHandler(ctx) {
         }
         return json(res, 200, panel.ok(result.proxy))
       }
+      if (req.method === 'POST' && p === '/api/panel/proxies/bulk-delete') {
+        const body = await readBody(req, 256 * 1024)
+        const rawIds = Array.isArray(body?.ids) ? body.ids : []
+        const ids = [...new Set(rawIds.map((v) => String(v || '').trim()).filter(Boolean))]
+        if (!ids.length) {
+          return json(res, 400, {
+            ok: false,
+            error: { type: 'invalid_request_error', code: 'missing_field', message: 'ids required', param: 'ids' },
+          })
+        }
+        const ident = panelIdentity(req)
+        const skipBound = body?.skip_bound === true
+        if (ident.role === 'user') {
+          for (const id of ids) {
+            const rawRow = (proxyPool.state?.proxies || []).find((proxy) => proxy.id === id)
+            if (!rawRow || String(rawRow.owner_user_id || '') !== String(req.panelUserId || '')) {
+              return json(res, 404, {
+                ok: false,
+                error: { type: 'not_found_error', code: 'proxy_not_found', message: 'proxy not found' },
+              })
+            }
+          }
+        }
+        const removedIds = []
+        const missing = []
+        const skippedBound = []
+        const removedEndpoints = []
+        for (const id of ids) {
+          const rawRow = (proxyPool.state?.proxies || []).find((proxy) => proxy.id === id)
+          if (!rawRow) {
+            missing.push(id)
+            continue
+          }
+          const targets =
+            Array.isArray(rawRow.bound_vm_ids) && rawRow.bound_vm_ids.length
+              ? [...rawRow.bound_vm_ids]
+              : rawRow.bound_vm_id
+                ? [rawRow.bound_vm_id]
+                : []
+          if (skipBound && targets.length) {
+            skippedBound.push({ id, bound_vm_ids: targets })
+            continue
+          }
+          const endpoint = { host: rawRow.host, port: rawRow.port, username: rawRow.username }
+          const result = proxyPool.remove(id)
+          if (!result.ok) {
+            missing.push(id)
+            continue
+          }
+          for (const unboundId of targets) {
+            bindVmProxy(cfg.paths.project, unboundId, null)
+            markUnschedulable(cfg.paths.project, unboundId, 'proxy_required')
+          }
+          if (egressEnabled()) stopProxyEgress(cfg.paths.project, id)
+          removedIds.push(id)
+          removedEndpoints.push(endpoint)
+        }
+        let clash = { removed: 0, affected_sources: [] }
+        if (removedEndpoints.length && ctx.clashSubscriptions?.removeProxyEndpoints) {
+          clash = await ctx.clashSubscriptions.removeProxyEndpoints(removedEndpoints)
+        }
+        return json(
+          res,
+          200,
+          panel.ok({
+            deleted: removedIds.length,
+            removed_ids: removedIds,
+            missing,
+            skipped_bound: skippedBound,
+            clash_removed: clash.removed,
+          }),
+        )
+      }
       if (req.method === 'DELETE' && /^\/api\/panel\/proxies\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
+        const rawRow = (proxyPool.state?.proxies || []).find((proxy) => proxy.id === id)
         const snap = proxyPool.snapshot().proxies.find((proxy) => proxy.id === id)
         const targets = snap?.bound_vm_ids?.length ? snap.bound_vm_ids : snap?.bound_vm_id ? [snap.bound_vm_id] : []
+        const endpoint = rawRow ? { host: rawRow.host, port: rawRow.port, username: rawRow.username } : null
         const result = proxyPool.remove(id)
         if (!result.ok)
           return json(res, 404, {
@@ -6020,6 +6120,9 @@ export function createPanelHandler(ctx) {
           markUnschedulable(cfg.paths.project, unboundId, 'proxy_required')
         }
         if (egressEnabled()) stopProxyEgress(cfg.paths.project, id)
+        if (endpoint && ctx.clashSubscriptions?.removeProxyEndpoints) {
+          await ctx.clashSubscriptions.removeProxyEndpoints([endpoint])
+        }
         return json(res, 200, panel.ok(result.removed))
       }
       // Auto-allocate proxy for a VM

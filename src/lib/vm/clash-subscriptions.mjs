@@ -19,6 +19,43 @@ const refreshMinutes = (value = CLASH_REFRESH_MINUTES) => {
 }
 const nextRefresh = (now, minutes) => new Date(now + minutes * 60000).toISOString()
 const MAX_NODES = 500
+const PREVIEW_TTL_MS = 15 * 60 * 1000
+const MAX_PREVIEWS = 10
+const nodeSummary = (proxy) => ({
+  name: proxy.name,
+  type: proxy.type,
+  server: proxy.server,
+  port: proxy.port,
+})
+function boundVmIdsOf(row) {
+  if (!row) return []
+  if (Array.isArray(row.bound_vm_ids) && row.bound_vm_ids.length) return row.bound_vm_ids
+  const raw = row.bound_vm_id
+  if (!raw) return []
+  if (Array.isArray(raw)) return raw.filter(Boolean)
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return []
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (Array.isArray(parsed)) return parsed.filter(Boolean)
+      } catch {}
+    }
+    return [trimmed]
+  }
+  return []
+}
+function normalizeSelectedNames(selected_names) {
+  if (selected_names === undefined) return undefined
+  if (!Array.isArray(selected_names)) fail('selected_names must be an array of node names')
+  const set = new Set()
+  for (const item of selected_names) {
+    if (typeof item !== 'string' || !item.trim()) fail('selected_names must contain non-empty strings')
+    set.add(item.trim())
+  }
+  return set
+}
 const TYPES = new Set([
   'ss',
   'ssr',
@@ -213,28 +250,42 @@ export class ClashSubscriptions {
     this.now = now
     this.busy = false
     this.timer = null
+    this.previews = new Map()
     this.state = { version: 1, sources: [] }
     const statePath = path.join(this.dir, 'subscriptions.json')
     if (fs.existsSync(statePath)) this.state = JSON.parse(fs.readFileSync(statePath, 'utf8'))
   }
 
+  findPoolRow(node) {
+    return this.proxyPool.state.proxies.find(
+      (p) => p.host === this.host && p.port === node.port && p.username === node.username,
+    )
+  }
+
+  sourceStatus(s) {
+    const catalogCount = Array.isArray(s.catalog) ? s.catalog.length : s.nodes.filter((n) => !n.retired).length
+    return {
+      id: s.id,
+      name: s.name,
+      nodes: s.nodes.filter((n) => !n.retired).length,
+      catalog_nodes: catalogCount,
+      selective: !!s.selective,
+      retired: s.nodes.filter((n) => n.retired).length,
+      updated_at: s.updated_at,
+      has_url: !!s.url,
+      auto_refresh: !!s.url && s.auto_refresh === true,
+      refresh_interval_minutes: s.refresh_interval_minutes || CLASH_REFRESH_MINUTES,
+      last_attempt_at: s.last_attempt_at || null,
+      last_success_at: s.last_success_at || null,
+      next_refresh_at: s.next_refresh_at || null,
+      last_error: s.last_error || null,
+    }
+  }
+
   status() {
     return {
       configured: !!(this.controller && this.secret),
-      sources: this.state.sources.map((s) => ({
-        id: s.id,
-        name: s.name,
-        nodes: s.nodes.filter((n) => !n.retired).length,
-        retired: s.nodes.filter((n) => n.retired).length,
-        updated_at: s.updated_at,
-        has_url: !!s.url,
-        auto_refresh: !!s.url && s.auto_refresh === true,
-        refresh_interval_minutes: s.refresh_interval_minutes || CLASH_REFRESH_MINUTES,
-        last_attempt_at: s.last_attempt_at || null,
-        last_success_at: s.last_success_at || null,
-        next_refresh_at: s.next_refresh_at || null,
-        last_error: s.last_error || null,
-      })),
+      sources: this.state.sources.map((s) => this.sourceStatus(s)),
     }
   }
 
@@ -440,6 +491,335 @@ export class ClashSubscriptions {
     }
   }
 
+  prunePreviews() {
+    const cutoff = this.now() - PREVIEW_TTL_MS
+    for (const [id, entry] of this.previews.entries()) {
+      if (entry.created_at < cutoff) this.previews.delete(id)
+    }
+    while (this.previews.size > MAX_PREVIEWS) {
+      const oldest = this.previews.keys().next().value
+      if (!oldest) break
+      this.previews.delete(oldest)
+    }
+  }
+
+  async preview({ url, yaml } = {}) {
+    url = typeof url === 'string' ? url.trim() : url
+    if (!!url === !!yaml) fail('Provide either a subscription URL or YAML, not both')
+    const parsed = parseClash(url ? await this.download(url) : yaml)
+    this.prunePreviews()
+    const preview_id = crypto.randomUUID()
+    this.previews.set(preview_id, {
+      url: url || null,
+      proxies: parsed.proxies,
+      skipped: parsed.skipped,
+      created_at: this.now(),
+    })
+    return {
+      preview_id,
+      total: parsed.proxies.length,
+      skipped: parsed.skipped,
+      nodes: parsed.proxies.map(nodeSummary),
+    }
+  }
+
+  async commitState(next) {
+    const config = await this.apply(next)
+    try {
+      atomicWrite(path.join(this.dir, 'config.yaml'), config)
+      atomicWrite(path.join(this.dir, 'subscriptions.json'), next)
+    } catch {
+      await this.apply(this.state).catch(() => {})
+      try {
+        atomicWrite(path.join(this.dir, 'config.yaml'), this.config(this.state))
+      } catch {}
+      fail('Cannot persist Clash state; check data directory permissions')
+    }
+    this.state = next
+    return config
+  }
+
+  async getNodes(sourceId, { refresh = false } = {}) {
+    if (refresh && this.busy) fail('Another Clash import is in progress')
+    let source = this.source(sourceId)
+    let skipped = 0
+    let refreshed = false
+    if (refresh) {
+      if (!source.url) fail('Reimport this subscription URL once to refresh available nodes')
+      this.busy = true
+      try {
+        const parsed = parseClash(await this.download(source.url))
+        skipped = parsed.skipped
+        const nowIso = new Date(this.now()).toISOString()
+        source = {
+          ...source,
+          catalog: parsed.proxies,
+          updated_at: nowIso,
+          last_attempt_at: nowIso,
+          last_success_at: nowIso,
+          last_error: null,
+        }
+        this.persist({ ...this.state, sources: this.state.sources.map((s) => (s.id === sourceId ? source : s)) })
+        refreshed = true
+      } finally {
+        this.busy = false
+      }
+    }
+    const catalog = Array.isArray(source.catalog) ? source.catalog : source.nodes.map((n) => n.proxy)
+    const nodeByName = new Map(source.nodes.map((n) => [n.proxy.name, n]))
+    const seen = new Set()
+    const nodes = []
+    for (const proxy of catalog) {
+      seen.add(proxy.name)
+      const imported = nodeByName.get(proxy.name)
+      const row = imported ? this.findPoolRow(imported) : null
+      nodes.push({
+        ...nodeSummary(proxy),
+        imported: !!imported,
+        retired: !!imported?.retired,
+        in_catalog: true,
+        proxy_id: row?.id || null,
+        enabled: row ? row.enabled !== false : null,
+        bound_vm_ids: boundVmIdsOf(row),
+      })
+    }
+    for (const imported of source.nodes) {
+      if (seen.has(imported.proxy.name)) continue
+      const row = this.findPoolRow(imported)
+      nodes.push({
+        ...nodeSummary(imported.proxy),
+        imported: true,
+        retired: !!imported.retired,
+        in_catalog: false,
+        proxy_id: row?.id || null,
+        enabled: row ? row.enabled !== false : null,
+        bound_vm_ids: boundVmIdsOf(row),
+      })
+    }
+    return {
+      source: this.sourceStatus(source),
+      refreshed,
+      skipped,
+      nodes,
+    }
+  }
+
+  async selectNodes({ source_id, selected_names, force = false } = {}) {
+    if (this.busy) fail('Another Clash import is in progress')
+    if (!this.controller || !this.secret) fail('Enable the Mihomo sidecar first')
+    const selected = normalizeSelectedNames(selected_names)
+    if (selected === undefined) fail('selected_names is required')
+    const previous = this.source(source_id)
+    const catalog = Array.isArray(previous.catalog) ? previous.catalog : previous.nodes.map((n) => n.proxy)
+    const catalogByName = new Map(catalog.map((p) => [p.name, p]))
+    const prevByName = new Map(previous.nodes.map((n) => [n.proxy.name, n]))
+    for (const name of selected) {
+      if (!catalogByName.has(name) && !prevByName.has(name)) {
+        fail(`Node "${name}" is not in this subscription catalog`)
+      }
+    }
+
+    const toRemove = []
+    const blocked = []
+    for (const old of previous.nodes) {
+      if (selected.has(old.proxy.name)) continue
+      const row = this.findPoolRow(old)
+      const boundVmIds = boundVmIdsOf(row)
+      if (boundVmIds.length && !force) {
+        blocked.push({
+          name: old.proxy.name,
+          proxy_id: row?.id || null,
+          bound_vm_ids: boundVmIds,
+        })
+      }
+      toRemove.push({ node: old, row, bound_vm_ids: boundVmIds })
+    }
+    if (blocked.length) {
+      const err = new Error('Selected nodes to remove are currently bound to VMs')
+      err.code = 'clash_bound_nodes'
+      err.bound = blocked
+      err.details = { bound: blocked }
+      throw err
+    }
+
+    this.busy = true
+    try {
+      const used = new Set(
+        this.state.sources.flatMap((s) =>
+          (s.id === source_id ? s.nodes.filter((n) => selected.has(n.proxy.name)) : s.nodes).map((n) => n.port),
+        ),
+      )
+      const nextNodes = []
+      const seenNames = new Set()
+      let addedCount = 0
+      let keptCount = 0
+      for (const proxy of catalog) {
+        if (!selected.has(proxy.name)) continue
+        seenNames.add(proxy.name)
+        const old = prevByName.get(proxy.name)
+        let port = old?.port
+        if (!port) {
+          port = this.portStart
+          while (used.has(port)) port++
+          if (!Number.isInteger(port) || port < 1024 || port > 65535) fail('Clash listener port range exhausted')
+          used.add(port)
+          addedCount++
+        } else {
+          keptCount++
+        }
+        nextNodes.push({
+          key: old?.key || `clash-${crypto.randomUUID()}`,
+          port,
+          username: old?.username || crypto.randomBytes(12).toString('hex'),
+          password: old?.password || crypto.randomBytes(24).toString('hex'),
+          retired: false,
+          proxy,
+        })
+      }
+      for (const old of previous.nodes) {
+        if (!selected.has(old.proxy.name) || seenNames.has(old.proxy.name)) continue
+        keptCount++
+        nextNodes.push(old)
+      }
+
+      const source = {
+        ...previous,
+        selective: true,
+        catalog,
+        updated_at: new Date(this.now()).toISOString(),
+        nodes: nextNodes,
+      }
+      const next = {
+        version: 1,
+        sources: this.state.sources.map((s) => (s.id === source_id ? source : s)),
+      }
+      const unchanged = isDeepStrictEqual(this.config(this.state), this.config(next))
+      if (unchanged) {
+        this.persist(next)
+      } else {
+        await this.commitState(next)
+      }
+      if (nextNodes.length) {
+        this.syncPool(previous)
+      }
+      const removedProxies = []
+      for (const item of toRemove) {
+        const row = item.row || this.findPoolRow(item.node)
+        if (row) {
+          this.proxyPool.remove(row.id)
+          removedProxies.push({
+            id: row.id,
+            name: item.node.proxy.name,
+            bound_vm_ids: item.bound_vm_ids,
+          })
+        }
+      }
+      return {
+        added: addedCount,
+        removed: toRemove.length,
+        kept: keptCount,
+        removed_proxies: removedProxies,
+        source: this.sourceStatus(source),
+      }
+    } finally {
+      this.busy = false
+    }
+  }
+
+  async deleteSource(sourceId, { force = false } = {}) {
+    if (this.busy) fail('Another Clash import is in progress')
+    const previous = this.source(sourceId)
+    const rows = []
+    const blocked = []
+    for (const node of previous.nodes) {
+      const row = this.findPoolRow(node)
+      const boundVmIds = boundVmIdsOf(row)
+      if (boundVmIds.length && !force) {
+        blocked.push({
+          name: node.proxy.name,
+          proxy_id: row?.id || null,
+          bound_vm_ids: boundVmIds,
+        })
+      }
+      rows.push({ node, row, bound_vm_ids: boundVmIds })
+    }
+    if (blocked.length) {
+      const err = new Error('Subscription has nodes currently bound to VMs')
+      err.code = 'clash_bound_nodes'
+      err.bound = blocked
+      err.details = { bound: blocked }
+      throw err
+    }
+
+    this.busy = true
+    try {
+      const next = {
+        version: 1,
+        sources: this.state.sources.filter((s) => s.id !== sourceId),
+      }
+      if (this.controller && this.secret) {
+        await this.commitState(next)
+      } else {
+        this.persist(next)
+      }
+      const removedProxies = []
+      for (const item of rows) {
+        if (item.row) {
+          this.proxyPool.remove(item.row.id)
+          removedProxies.push({
+            id: item.row.id,
+            name: item.node.proxy.name,
+            bound_vm_ids: item.bound_vm_ids,
+          })
+        }
+      }
+      return {
+        deleted: true,
+        source_id: previous.id,
+        source_name: previous.name,
+        removed: rows.length,
+        removed_proxies: removedProxies,
+      }
+    } finally {
+      this.busy = false
+    }
+  }
+
+  async removeProxyEndpoints(endpoints = []) {
+    if (!Array.isArray(endpoints) || !endpoints.length) return { removed: 0 }
+    const keys = new Set(
+      endpoints
+        .filter((e) => e && e.host === this.host && Number.isInteger(e.port) && typeof e.username === 'string')
+        .map((e) => `${e.port}\0${e.username}`),
+    )
+    if (!keys.size) return { removed: 0 }
+    let removed = 0
+    const sources = this.state.sources.map((s) => {
+      const kept = s.nodes.filter((n) => !keys.has(`${n.port}\0${n.username}`))
+      if (kept.length === s.nodes.length) return s
+      removed += s.nodes.length - kept.length
+      return {
+        ...s,
+        selective: true,
+        catalog: Array.isArray(s.catalog) ? s.catalog : s.nodes.map((n) => n.proxy),
+        updated_at: new Date(this.now()).toISOString(),
+        nodes: kept,
+      }
+    })
+    if (!removed) return { removed: 0 }
+    const next = { version: 1, sources }
+    this.persist(next)
+    if (this.controller && this.secret) {
+      try {
+        const config = await this.apply(next)
+        atomicWrite(path.join(this.dir, 'config.yaml'), config)
+      } catch {
+        // Persist already succeeded so the node will not resurrect; sidecar sync is best-effort here.
+      }
+    }
+    return { removed }
+  }
+
   async import(options = {}) {
     if (this.busy) fail('Another Clash import is in progress')
     this.busy = true
@@ -450,30 +830,64 @@ export class ClashSubscriptions {
     }
   }
 
-  async importLocked({ name, url, yaml, auto_refresh, refresh_interval_minutes } = {}, protectBound = false) {
+  async importLocked(
+    { name, url, yaml, preview_id, selected_names, auto_refresh, refresh_interval_minutes } = {},
+    protectBound = false,
+  ) {
     if (!this.controller || !this.secret) fail('Enable the Mihomo sidecar first')
     name = typeof name === 'string' ? name.trim() : ''
     url = typeof url === 'string' ? url.trim() : url
     if (!name || name.length > 80) fail('Subscription name is required (at most 80 characters)')
-    if (!!url === !!yaml) fail('Provide either a subscription URL or YAML, not both')
     if (auto_refresh !== undefined && typeof auto_refresh !== 'boolean') fail('auto_refresh must be a boolean')
-    if (auto_refresh && !url) fail('Automatic updates require a subscription URL')
+    const explicitSelection = normalizeSelectedNames(selected_names)
+
+    let catalog
+    let skipped = 0
+    let resolvedUrl = url || null
+    if (preview_id) {
+      this.prunePreviews()
+      const cached = this.previews.get(preview_id)
+      if (!cached) fail('Preview expired or not found; fetch nodes again')
+      catalog = cached.proxies
+      skipped = cached.skipped
+      resolvedUrl = cached.url || null
+      this.previews.delete(preview_id)
+    } else {
+      if (!!url === !!yaml) fail('Provide either a subscription URL or YAML, not both')
+      const parsed = parseClash(url ? await this.download(url) : yaml)
+      catalog = parsed.proxies
+      skipped = parsed.skipped
+    }
+
+    if (auto_refresh && !resolvedUrl) fail('Automatic updates require a subscription URL')
     const previous = this.state.sources.find((s) => s.name === name)
     const interval = refreshMinutes(refresh_interval_minutes ?? previous?.refresh_interval_minutes)
-    const { proxies, skipped } = parseClash(url ? await this.download(url) : yaml)
+    const selective = explicitSelection !== undefined ? true : Boolean(previous?.selective)
+    let proxies
+    if (explicitSelection !== undefined) {
+      proxies = catalog.filter((p) => explicitSelection.has(p.name))
+    } else if (selective && previous) {
+      const existingNames = new Set(previous.nodes.map((n) => n.proxy.name))
+      proxies = catalog.filter((p) => existingNames.has(p.name))
+    } else {
+      proxies = catalog
+    }
+
     const now = this.now()
-    const automatic = !!url && (auto_refresh ?? previous?.auto_refresh ?? true)
+    const automatic = !!resolvedUrl && (auto_refresh ?? previous?.auto_refresh ?? true)
     const source = {
       id: previous?.id || crypto.randomUUID(),
       name,
       updated_at: new Date(now).toISOString(),
-      url: url || null,
+      url: resolvedUrl,
       auto_refresh: automatic,
       refresh_interval_minutes: interval,
       last_attempt_at: new Date(now).toISOString(),
       last_success_at: new Date(now).toISOString(),
       next_refresh_at: automatic ? nextRefresh(now, interval) : null,
       last_error: null,
+      selective,
+      catalog,
       nodes: [],
     }
     const used = new Set(this.state.sources.flatMap((s) => s.nodes.map((n) => n.port)))
@@ -501,11 +915,7 @@ export class ClashSubscriptions {
       ...retired.map((n) => ({
         ...n,
         retired: true,
-        resume_enabled: n.retired
-          ? n.resume_enabled
-          : this.proxyPool.state.proxies.find(
-              (p) => p.host === this.host && p.port === n.port && p.username === n.username,
-            )?.enabled !== false,
+        resume_enabled: n.retired ? n.resume_enabled : this.findPoolRow(n)?.enabled !== false,
       })),
     )
     const next = {
@@ -517,10 +927,8 @@ export class ClashSubscriptions {
     // Updates may not silently change a live slot's route (including credential rotations).
     if (protectBound && previous) {
       for (const old of previous.nodes) {
-        const row = this.proxyPool.state.proxies.find(
-          (p) => p.host === this.host && p.port === old.port && p.username === old.username,
-        )
-        if (!row?.bound_vm_id && !row?.bound_vm_ids?.length) continue
+        const row = this.findPoolRow(old)
+        if (!boundVmIdsOf(row).length) continue
         const node = source.nodes.find((n) => n.key === old.key)
         if (old.retired !== node?.retired || !isDeepStrictEqual(old.proxy, node?.proxy)) {
           const error = new Error('Bound nodes changed')
@@ -538,21 +946,10 @@ export class ClashSubscriptions {
         unchanged: true,
         retained_disabled: retired.length,
         skipped,
-        source: { id: source.id, name: source.name, nodes: proxies.length },
+        source: this.sourceStatus(source),
       }
     }
-    const config = await this.apply(next)
-    try {
-      atomicWrite(path.join(this.dir, 'config.yaml'), config)
-      atomicWrite(path.join(this.dir, 'subscriptions.json'), next)
-    } catch {
-      await this.apply(this.state).catch(() => {})
-      try {
-        atomicWrite(path.join(this.dir, 'config.yaml'), this.config(this.state))
-      } catch {}
-      fail('Cannot persist Clash state; check data directory permissions')
-    }
-    this.state = next
+    await this.commitState(next)
     const result = this.syncPool(previous)
     return {
       added: result.added,
@@ -560,7 +957,7 @@ export class ClashSubscriptions {
       unchanged: false,
       retained_disabled: retired.length,
       skipped,
-      source: { id: source.id, name: source.name, nodes: proxies.length },
+      source: this.sourceStatus(source),
     }
   }
 }

@@ -440,3 +440,185 @@ test('interval validation, busy lock and scheduler lifecycle are bounded', async
   manager.stopScheduler()
   assert.equal(manager.timer, null)
 })
+
+test('preview and selective import store full catalog, import only chosen nodes, and refresh never adds unselected nodes', async (t) => {
+  let upstream = JSON.stringify({
+    proxies: [
+      {
+        name: 'JP-01',
+        type: 'ss',
+        server: 'jp1.example.com',
+        port: 8388,
+        cipher: 'aes-128-gcm',
+        password: 'secret-jp1',
+      },
+      {
+        name: 'US-01',
+        type: 'ss',
+        server: 'us1.example.com',
+        port: 8389,
+        cipher: 'aes-128-gcm',
+        password: 'secret-us1',
+      },
+      {
+        name: 'SG-01',
+        type: 'ss',
+        server: 'sg1.example.com',
+        port: 8390,
+        cipher: 'aes-128-gcm',
+        password: 'secret-sg1',
+      },
+    ],
+  })
+  const { manager, pool, dataDir } = fixture(t, {
+    download: async () => upstream,
+  })
+  const preview = await manager.preview({ url: 'https://provider.example/sub?token=secret-token' })
+  assert.ok(preview.preview_id)
+  assert.equal(preview.total, 3)
+  assert.deepEqual(
+    preview.nodes.map((n) => n.name),
+    ['JP-01', 'US-01', 'SG-01'],
+  )
+  assert.ok(!JSON.stringify(preview).includes('secret-jp1'))
+  assert.ok(!JSON.stringify(preview).includes('secret-token'))
+
+  const imported = await manager.import({
+    name: 'airport-a',
+    preview_id: preview.preview_id,
+    selected_names: ['JP-01'],
+  })
+  assert.equal(imported.added, 1)
+  assert.equal(imported.source.nodes, 1)
+  assert.equal(imported.source.catalog_nodes, 3)
+  assert.equal(imported.source.selective, true)
+  assert.equal(pool.state.proxies.length, 1)
+  assert.match(pool.state.proxies[0].label, /JP-01/)
+
+  // Upstream updates JP-01 and adds UK-01; refresh must update JP-01 and catalog, never importing US/SG/UK.
+  upstream = JSON.stringify({
+    proxies: [
+      {
+        name: 'JP-01',
+        type: 'ss',
+        server: 'jp1-v2.example.com',
+        port: 8388,
+        cipher: 'aes-128-gcm',
+        password: 'secret-jp1',
+      },
+      {
+        name: 'US-01',
+        type: 'ss',
+        server: 'us1.example.com',
+        port: 8389,
+        cipher: 'aes-128-gcm',
+        password: 'secret-us1',
+      },
+      {
+        name: 'UK-01',
+        type: 'ss',
+        server: 'uk1.example.com',
+        port: 8391,
+        cipher: 'aes-128-gcm',
+        password: 'secret-uk1',
+      },
+    ],
+  })
+  const sourceId = imported.source.id
+  await manager.refresh(sourceId)
+  assert.equal(pool.state.proxies.length, 1)
+  assert.equal(manager.state.sources[0].nodes[0].proxy.server, 'jp1-v2.example.com')
+  assert.equal(manager.state.sources[0].catalog.length, 3)
+
+  const nodesResp = await manager.getNodes(sourceId)
+  assert.equal(nodesResp.nodes.length, 3)
+  const jp = nodesResp.nodes.find((n) => n.name === 'JP-01')
+  const uk = nodesResp.nodes.find((n) => n.name === 'UK-01')
+  assert.equal(jp.imported, true)
+  assert.ok(jp.proxy_id)
+  assert.equal(uk.imported, false)
+  assert.equal(uk.proxy_id, null)
+  assert.ok(persisted(dataDir).sources[0].selective)
+})
+
+test('selectNodes adds/removes nodes, guards bound nodes unless forced, and pushes empty config when 0 remain', async (t) => {
+  const { manager, pool, calls, dataDir } = fixture(t)
+  const sourceYaml = JSON.stringify({
+    proxies: [
+      { name: 'JP-01', type: 'ss', server: 'jp1.example.com', port: 8388, cipher: 'aes-128-gcm', password: 'p1' },
+      { name: 'US-01', type: 'ss', server: 'us1.example.com', port: 8389, cipher: 'aes-128-gcm', password: 'p2' },
+    ],
+  })
+  const imp = await manager.import({ name: 'sub', yaml: sourceYaml, selected_names: ['JP-01'] })
+  const sourceId = imp.source.id
+  pool.state.proxies[0].bound_vm_id = JSON.stringify(['vm-01'])
+  pool.save()
+
+  // Add US-01 while keeping JP-01
+  const added = await manager.selectNodes({ source_id: sourceId, selected_names: ['JP-01', 'US-01'] })
+  assert.equal(added.added, 1)
+  assert.equal(added.removed, 0)
+  assert.equal(added.kept, 1)
+  assert.equal(pool.state.proxies.length, 2)
+
+  // Try removing bound JP-01 without force -> blocked with clash_bound_nodes
+  await assert.rejects(
+    manager.selectNodes({ source_id: sourceId, selected_names: ['US-01'] }),
+    (err) => err?.code === 'clash_bound_nodes' && err?.details?.bound?.length === 1,
+  )
+  assert.equal(pool.state.proxies.length, 2)
+
+  // Force remove JP-01 and US-01 -> 0 listeners pushed to Mihomo & empty pool
+  const cleared = await manager.selectNodes({ source_id: sourceId, selected_names: [], force: true })
+  assert.equal(cleared.removed, 2)
+  assert.equal(cleared.removed_proxies.length, 2)
+  assert.equal(pool.state.proxies.length, 0)
+  const lastConfig = calls.at(-1)
+  assert.equal(lastConfig.listeners.length, 0)
+  assert.equal(lastConfig.proxies.length, 0)
+  assert.equal(persisted(dataDir).sources[0].nodes.length, 0)
+})
+
+test('deleteSource and removeProxyEndpoints prevent zombie resurrection on restart or refresh', async (t) => {
+  const sourceYaml = JSON.stringify({
+    proxies: [
+      { name: 'JP-01', type: 'ss', server: 'jp1.example.com', port: 8388, cipher: 'aes-128-gcm', password: 'p1' },
+      { name: 'US-01', type: 'ss', server: 'us1.example.com', port: 8389, cipher: 'aes-128-gcm', password: 'p2' },
+    ],
+  })
+  const { manager, pool, dataDir, calls } = fixture(t, { download: async () => sourceYaml })
+  const imp = await manager.import({ name: 'sub', url: 'https://provider.example/sub' })
+  assert.equal(pool.state.proxies.length, 2)
+
+  // Simulate deleting one proxy row directly from proxyPool + notifying Clash manager
+  const jpRow = pool.state.proxies.find((p) => p.label.includes('JP-01'))
+  pool.remove(jpRow.id)
+  const syncRes = await manager.removeProxyEndpoints([jpRow])
+  assert.equal(syncRes.removed, 1)
+  assert.equal(manager.state.sources[0].selective, true)
+  assert.equal(manager.state.sources[0].nodes.length, 1)
+
+  // Refreshing must NOT resurrect JP-01
+  await manager.refresh(imp.source.id)
+  assert.equal(pool.state.proxies.length, 1)
+  assert.ok(!pool.state.proxies.some((p) => p.label.includes('JP-01')))
+
+  // Restarting manager must NOT resurrect JP-01
+  const restarted = new ClashSubscriptions({
+    dataDir,
+    proxyPool: pool,
+    controller: 'http://127.0.0.1:9090',
+    secret: 'test-secret',
+    fetchImpl: async () => ({ ok: true, status: 204, text: async () => '' }),
+  })
+  await restarted.restore()
+  assert.equal(pool.state.proxies.length, 1)
+
+  // Deleting entire source removes remaining proxy and closes listeners
+  const del = await restarted.deleteSource(imp.source.id)
+  assert.equal(del.deleted, true)
+  assert.equal(del.removed_proxies.length, 1)
+  assert.equal(pool.state.proxies.length, 0)
+  assert.equal(persisted(dataDir).sources.length, 0)
+  assert.ok(calls.length > 0)
+})

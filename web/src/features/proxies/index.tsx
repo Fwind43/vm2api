@@ -2,12 +2,13 @@ import { useCallback, useDeferredValue, useMemo, useState } from 'react'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { VmProxySnap } from '@/types/panel-vm'
-import { Plus, Settings2 } from 'lucide-react'
+import { Layers, Plus, Settings2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useVmIndex } from '@/hooks/use-vm-index'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Sheet,
   SheetContent,
@@ -20,6 +21,7 @@ import { PageHeader } from '@/components/page-header'
 import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { ClashImportPanel } from './clash-import-panel'
 import { ProxyBulkActions } from './proxy-bulk-actions'
 import { ProxyEditDialog } from './proxy-edit-dialog'
 import { createProxyHover } from './proxy-hover'
@@ -113,10 +115,13 @@ export function ProxiesPage() {
   // 关闭时只收 open，内容保持到滑出动画结束，不会在关的那一刻闪成另一个面板。
   const [drawer, setDrawer] = useState<{
     open: boolean
-    kind: 'import' | 'settings'
+    kind: 'import' | 'clash' | 'settings'
   }>({ open: false, kind: 'import' })
   const [dragVm, setDragVm] = useState('')
   const [delId, setDelId] = useState('')
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
+  const [bulkDelOpen, setBulkDelOpen] = useState(false)
+  const [bulkSkipBound, setBulkSkipBound] = useState(true)
   const [disableId, setDisableId] = useState('')
   const [editId, setEditId] = useState('')
   const [unbindTarget, setUnbindTarget] = useState<{
@@ -179,6 +184,50 @@ export function ProxiesPage() {
   const disabling = list.find((p) => p.id === disableId)
   const editing = list.find((p) => p.id === editId) || null
 
+  const activeSelectedIds = useMemo(() => {
+    if (!selectedIds.size) return new Set<string>()
+    const valid = new Set(list.map((p) => p.id).filter(Boolean))
+    const next = new Set<string>()
+    for (const id of selectedIds) {
+      if (valid.has(id)) next.add(id)
+    }
+    return next
+  }, [list, selectedIds])
+
+  const selectedProxies = useMemo(
+    () => list.filter((p) => !!p.id && activeSelectedIds.has(p.id)),
+    [list, activeSelectedIds]
+  )
+  const selectedBoundCount = useMemo(
+    () => selectedProxies.filter((p) => proxyBoundIds(p).length > 0).length,
+    [selectedProxies]
+  )
+  const selectedUnboundCount = selectedProxies.length - selectedBoundCount
+
+  const toggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
+
+  const selectMany = useCallback((ids: string[], checked: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      for (const id of ids) {
+        if (checked) next.add(id)
+        else next.delete(id)
+      }
+      return next
+    })
+  }, [])
+
+  const clearSelection = useCallback(() => {
+    setSelectedIds(new Set())
+  }, [])
+
   const probeOne = useMutation({
     mutationKey: PROBE_KEY,
     mutationFn: (id: string) =>
@@ -212,9 +261,42 @@ export function ProxiesPage() {
       api(`/api/panel/proxies/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       }),
-    onSuccess: async () => {
+    onSuccess: async (_data, id) => {
       toast.success('已删除')
       setDelId('')
+      setSelectedIds((prev) => {
+        if (!prev.has(id)) return prev
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
+      await refresh()
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+  const bulkDelete = useMutation({
+    mutationFn: ({ ids, skipBound }: { ids: string[]; skipBound: boolean }) =>
+      api<{
+        deleted: string[]
+        skipped_bound: string[]
+        not_found: string[]
+      }>('/api/panel/proxies/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ ids, skip_bound: skipBound }),
+      }),
+    onSuccess: async (res) => {
+      const parts = [`已删除 ${res.deleted.length} 个代理`]
+      if (res.skipped_bound.length) {
+        parts.push(`跳过 ${res.skipped_bound.length} 个已绑节点`)
+      }
+      toast.success(parts.join('，'))
+      setBulkDelOpen(false)
+      setSelectedIds((prev) => {
+        const next = new Set(prev)
+        for (const id of res.deleted) next.delete(id)
+        for (const id of res.not_found) next.delete(id)
+        return next
+      })
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -371,6 +453,14 @@ export function ProxiesPage() {
               <Button
                 variant='outline'
                 size='sm'
+                onClick={() => setDrawer({ open: true, kind: 'clash' })}
+              >
+                <Layers aria-hidden='true' />
+                订阅管理
+              </Button>
+              <Button
+                variant='outline'
+                size='sm'
                 onClick={() => setDrawer({ open: true, kind: 'settings' })}
               >
                 <Settings2 aria-hidden='true' />
@@ -483,6 +573,17 @@ export function ProxiesPage() {
                 binding: bind.isPending || unbind.isPending,
               }}
               actions={actions}
+              selectedIds={activeSelectedIds}
+              onToggleSelect={toggleSelect}
+              onSelectMany={selectMany}
+              onClearSelection={clearSelection}
+              onBulkDelete={() => {
+                setBulkSkipBound(
+                  selectedBoundCount > 0 && selectedUnboundCount > 0
+                )
+                setBulkDelOpen(true)
+              }}
+              bulkDeleting={bulkDelete.isPending}
             />
           </div>
         </div>
@@ -495,16 +596,25 @@ export function ProxiesPage() {
       >
         <SheetContent
           side='right'
-          className='w-[95vw] gap-0 overflow-y-auto sm:max-w-[420px]'
+          className={cn(
+            'w-[95vw] gap-0 overflow-y-auto',
+            drawer.kind === 'clash' ? 'sm:max-w-[600px]' : 'sm:max-w-[420px]'
+          )}
         >
           <SheetHeader className='border-b'>
             <SheetTitle>
-              {drawer.kind === 'settings' ? '池设置' : '添加代理'}
+              {drawer.kind === 'settings'
+                ? '池设置'
+                : drawer.kind === 'clash'
+                  ? 'Clash 订阅管理'
+                  : '添加代理'}
             </SheetTitle>
             <SheetDescription className='text-xs'>
               {drawer.kind === 'settings'
                 ? '绑定上限、自动探测、出口 DNS 与时区跟随，对整个代理池生效。'
-                : '粘贴 SOCKS5 行批量导入，或添加走所在 VPS 出口的本地代理。'}
+                : drawer.kind === 'clash'
+                  ? '先预览并勾选需要的订阅节点再导入，随时增删已选节点或删除订阅。'
+                  : '粘贴 SOCKS5 行批量导入，或添加走所在 VPS 出口的本地代理。'}
             </SheetDescription>
           </SheetHeader>
           <div className='p-4'>
@@ -517,6 +627,8 @@ export function ProxiesPage() {
                 dnsDisableSvcbHttps={cfg.dns_disable_svcb_https === true}
                 followProxyTimezone={cfg.follow_proxy_timezone !== false}
               />
+            ) : drawer.kind === 'clash' ? (
+              <ClashImportPanel standalone />
             ) : (
               <ProxyImportPanel hasLocal={list.some(proxyIsControlLocal)} />
             )}
@@ -553,6 +665,71 @@ export function ProxiesPage() {
         isLoading={remove.isPending}
         handleConfirm={() => {
           if (delId) remove.mutate(delId)
+        }}
+      />
+      <ConfirmDialog
+        open={bulkDelOpen}
+        onOpenChange={setBulkDelOpen}
+        title={`批量删除 ${selectedProxies.length} 个代理`}
+        desc={
+          selectedBoundCount > 0 ? (
+            <div className='space-y-3'>
+              <p>
+                已选 {selectedProxies.length} 个代理，其中{' '}
+                <strong className='text-foreground'>
+                  {selectedBoundCount} 个正被 VM 绑定
+                </strong>
+                。删除属于 Clash
+                订阅的节点时，将同步从对应订阅的已选列表移除，后续自动更新不会再自动恢复。
+              </p>
+              <label className='flex cursor-pointer items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-foreground'>
+                <Checkbox
+                  checked={bulkSkipBound}
+                  onCheckedChange={(checked) =>
+                    setBulkSkipBound(checked === true)
+                  }
+                />
+                <span>
+                  跳过已绑定 VM 的节点（仅删除 {selectedUnboundCount}{' '}
+                  个空闲节点）
+                </span>
+              </label>
+              {!bulkSkipBound ? (
+                <p className='text-xs text-destructive'>
+                  取消勾选后将先解绑相关 VM 并停止其出口容器，再删除全部{' '}
+                  {selectedProxies.length} 个代理。
+                </p>
+              ) : selectedUnboundCount === 0 ? (
+                <p className='text-xs text-muted-foreground'>
+                  当前选中项均已绑定 VM；如需强制删除，请先取消上方勾选。
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            `将删除所选的 ${selectedProxies.length} 个空闲代理节点。若包含 Clash 订阅节点，将同步取消其订阅选中状态，自动更新不会再复活。`
+          )
+        }
+        confirmText={
+          bulkSkipBound && selectedBoundCount > 0
+            ? `删除 ${selectedUnboundCount} 个空闲节点`
+            : `删除 ${selectedProxies.length} 个代理`
+        }
+        cancelBtnText='取消'
+        destructive
+        disabled={
+          selectedProxies.length === 0 ||
+          (selectedBoundCount > 0 &&
+            bulkSkipBound &&
+            selectedUnboundCount === 0)
+        }
+        isLoading={bulkDelete.isPending}
+        handleConfirm={() => {
+          const ids = Array.from(activeSelectedIds)
+          if (!ids.length) return
+          bulkDelete.mutate({
+            ids,
+            skipBound: selectedBoundCount > 0 && bulkSkipBound,
+          })
         }}
       />
       <ConfirmDialog
