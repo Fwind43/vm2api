@@ -12,7 +12,6 @@ import {
   geminiGoogleAccountBadge,
   isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
-import { summarizeGeminiQuotaFamilies } from '@/lib/gemini-quota-groups'
 import { healthBuckets, type HealthBucket } from '@/lib/vm-health'
 import {
   isRestrictedSchedule,
@@ -148,22 +147,6 @@ export function slotQuota(vm: Vm, now: number): SlotQuota {
         reason: 'unknown',
         title: '额度未知 · 以实际请求为准',
         detail: at ? `${fmtAgo(at) || at}业务请求成功` : '暂无成功的业务请求',
-      }
-    }
-    const families = summarizeGeminiQuotaFamilies(env, now).filter(
-      (family) => family.remainingPct != null
-    )
-    if (families.length) {
-      return {
-        kind: 'readings',
-        weeklyOnly: false,
-        items: families.map((family) => ({
-          key: family.key,
-          label: family.label,
-          left: family.remainingPct,
-          note: null,
-          reset: family.resetAt,
-        })),
       }
     }
   }

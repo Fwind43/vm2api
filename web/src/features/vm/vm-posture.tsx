@@ -3,6 +3,7 @@ import type { Vm } from '@/types/panel-vm'
 import { ArrowRight, Check, Layers, X } from 'lucide-react'
 import { credTypeOf } from '@/lib/cred-type'
 import { fmtUsd } from '@/lib/format'
+import { summarizeGeminiQuotaFamilies } from '@/lib/gemini-quota-groups'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
 import { claudeTier } from '@/lib/vm-status'
 import { sumVmLifetimeUsage } from '@/lib/vm-usage'
@@ -301,9 +302,18 @@ function GoogleProfile({ vms, now }: { vms: Vm[]; now: number }) {
       if (quota.reason === 'metered') metered += 1
       continue
     }
-    if (!quota.items.some((item) => item.left != null)) continue
+    const familyReadings = vm.gemini
+      ? summarizeGeminiQuotaFamilies(vm.gemini, now)
+          .filter((family) => family.remainingPct != null)
+          .map((family) => ({
+            label: family.label,
+            left: family.remainingPct,
+          }))
+      : []
+    const items = familyReadings.length ? familyReadings : quota.items
+    if (!items.some((item) => item.left != null)) continue
     read += 1
-    for (const { label, left } of quota.items) {
+    for (const { label, left } of items) {
       if (left == null) continue
       families.set(label, [...(families.get(label) ?? []), left])
     }

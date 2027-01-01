@@ -584,6 +584,57 @@ describe('简明巡检的额度、原因与主按钮', () => {
     })
   })
 
+  it('Gemini OAuth 槽位在卡片和概览展示 5H / 7D 窗口而非单行家族摘要', () => {
+    const slot = gemini({
+      account: {
+        state: 'ok',
+        quotas: [
+          {
+            model: 'gemini-2.5-pro',
+            remaining_fraction: 0.25,
+            reset_at: '2026-12-20T15:00:00Z',
+          },
+          {
+            model: 'gemini-2.5-flash',
+            remaining_fraction: 0.9,
+            reset_at: '2026-12-20T15:00:00Z',
+          },
+        ],
+        quota_groups: [
+          {
+            name: 'Gemini',
+            windows: [
+              {
+                id: 'gemini-5h',
+                period: '5h',
+                remaining_fraction: 0.25,
+                reset_at: '2026-12-20T15:00:00Z',
+              },
+              {
+                id: 'gemini-weekly',
+                period: 'weekly',
+                remaining_fraction: 0.6,
+                reset_at: '2026-12-26T12:00:00Z',
+              },
+            ],
+          },
+        ],
+      } as unknown as NonNullable<Vm['gemini']>['account'],
+    })
+    slot.utilization_5h = 0.75
+    slot.reset_5h = '2026-12-20T15:00:00Z'
+    slot.utilization_7d = 0.4
+    slot.reset_7d = '2026-12-26T12:00:00Z'
+
+    expect(slotQuota(slot, now)).toMatchObject({
+      kind: 'readings',
+      items: [
+        { key: '5h', label: '5H', left: 25 },
+        { key: '7d', label: '7D', left: 60 },
+      ],
+    })
+  })
+
   it('只有周额度的 OpenAI 账号不出现 5H', () => {
     const weekly = vm({
       platform: 'openai',

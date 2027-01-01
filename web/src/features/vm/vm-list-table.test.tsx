@@ -1562,14 +1562,35 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).not.toContain('普通槽')
     expect(table).not.toContain('$12.34')
 
-    // 2. 简明巡检的一行：额度、成功率、今日费用、在途
+    // 2. 简明巡检的一行：额度（5H / 7D 窗口）、成功率、今日费用、在途
     const row = html(<Brief vms={[gemini]} />)
+    expect(textOf(row)).toMatch(/5H\s+剩余\s*25%/)
+    expect(textOf(row)).toMatch(/7D\s+剩余\s*60%/)
     expect(row).toContain('>95.0%</b>')
     expect(row).toContain('>$3.45</b>')
     expect(row).toContain('在途')
     expect(row).toContain('>1/10</span>')
 
-    // 3. 顶部汇总把 Gemini 的费用和成功率算进去
+    // 2b. 卡片视图（简洁/详细方格）同样展示 5H / 7D 窗口，不被单行家族摘要覆盖
+    for (const detail of [false, true]) {
+      const card = html(
+        <VmTree
+          tree={buildTree([gemini], parseTreePrefs(null), false)}
+          groupBy='node'
+          detail={detail}
+          showSlotCode
+          collapsed={[]}
+          openId={null}
+          onOpen={noop}
+          onCollapse={noop}
+          onMove={noop}
+        />
+      )
+      expect(textOf(card)).toMatch(/5H\s+(?:剩余\s*)?25%/)
+      expect(textOf(card)).toMatch(/7D\s+(?:剩余\s*)?60%/)
+    }
+
+    // 3. 顶部汇总把 Gemini 的费用和成功率算进去，并保留姿态页「各系列平均剩余」
     const posture = html(
       <VmPosture
         vms={[gemini]}
@@ -1583,6 +1604,7 @@ describe('Gemini VM page full UI alignment', () => {
     expect(posture).toContain('$3.45')
     expect(posture).toContain('95.0%')
     expect(posture).toContain('有读数 <b>1</b>')
+    expect(posture).toContain('各系列平均剩余')
     expect(posture).not.toContain('普通槽')
 
     // 4. 抽屉列出多组共享额度、成本和窗口剩余
