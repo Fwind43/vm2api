@@ -4814,7 +4814,7 @@ pub(super) fn pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fres
     let find = |key: &NodeKey| {
         snap.nodes
             .iter()
-            .find(|n| &n.node_key == key)
+            .find(|n| n.node_key == *key)
             .expect("node in snapshot")
     };
 
