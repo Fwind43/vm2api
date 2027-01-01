@@ -4664,6 +4664,10 @@ pub(super) async fn upstream_refusals_pause_the_account_only_when_switched_on() 
 }
 
 pub(super) fn pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fresh_and_403_fire() {
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, NodeCapacityConfig, Provider, Role,
+        WeightTierMode,
+    };
     use std::sync::Mutex;
 
     let eng = SchedulerEngine::new(scheduler_core::EngineOptions::default());
@@ -4672,39 +4676,50 @@ pub(super) fn pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fres
     let stale_403 = NodeKey::from("claude_vm:stale-403-perm");
     let none_ts_401 = NodeKey::from("claude_vm:none-ts-401-perm");
 
-    let mk_node = |key: &NodeKey| scheduler_proto::NodeRegistration {
+    let mk_node = |key: &NodeKey, id: &str| BackendNodeConfig {
         node_key: key.clone(),
-        provider: scheduler_proto::Provider::Claude,
-        weight: 100,
-        tier: 1,
-        max_inflight: 4,
-        schedulable: true,
-        unschedulable_reason: None,
-        tier_rank: None,
-        effective_weight: None,
-        sub_weight: None,
-        slot_id: None,
-        group_id: None,
-        account_id: None,
-        routing_tags: vec![],
-        use_gemini_model_test: false,
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Anthropic,
+        protocol: Some(CompactString::const_new("anthropic")),
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 10,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
 
-    eng.bootstrap(scheduler_proto::BootstrapRequest {
+    eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-stale-401"),
-        role: scheduler_proto::Role::Leader,
+        role: Role::Leader,
         config_version: Some(1),
-        default_tier: 1,
-        nodes: vec![
-            mk_node(&stale_401),
-            mk_node(&fresh_401),
-            mk_node(&stale_403),
-            mk_node(&none_ts_401),
-        ],
-        sessions: vec![],
-        routing_policy: None,
-        host_memory_pressure: None,
-        gemini_health_config: None,
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                mk_node(&stale_401, "stale-401-perm"),
+                mk_node(&fresh_401, "fresh-401-perm"),
+                mk_node(&stale_403, "stale-403-perm"),
+                mk_node(&none_ts_401, "none-ts-401-perm"),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
     });
 
     let now_ms = eng.now_ms();
@@ -4721,7 +4736,7 @@ pub(super) fn pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fres
                 .into_iter()
                 .map(|nk| NodeTelemetryUpdate {
                     node_key: nk.clone(),
-                    credential_rotated_at_ms: Some(Some(rotated_at_ms)),
+                    credential_rotated_at_ms: Some(rotated_at_ms),
                     ..Default::default()
                 })
                 .collect(),
@@ -4739,7 +4754,7 @@ pub(super) fn pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fres
 
     let mk_pending = |status: u16, reason: &str| PendingAttemptFailure {
         canonical: CanonicalStreamError {
-            kind: StreamErrorKind::Auth,
+            code: CompactString::const_new("authentication_error"),
             message: "OAuth token has been revoked.".to_owned(),
             status,
             retryable: true,
