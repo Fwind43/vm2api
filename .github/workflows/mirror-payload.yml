@@ -1,0 +1,115 @@
+# Manual workflow to mirror upstream closed-source payload releases into this
+# repository so Docker/release builds never depend on upstream asset retention.
+name: mirror-payload
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: Upstream GitHub repository to mirror payload releases from
+        required: true
+        default: dofastted/vm2api
+        type: string
+      tags:
+        description: Comma-separated payload release tags to mirror
+        required: true
+        default: payload-2026.12.29-codex-kernel-0.5.34,payload-2026.12.28-crag-6.0.48,payload-2026.11.28-crag-debian13-1.1.0
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Mirror payload releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_REPO: ${{ inputs.source_repo }}
+          TAGS: ${{ inputs.tags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra tag_list <<< "$TAGS"
+          for raw_tag in "${tag_list[@]}"; do
+            tag=$(echo "$raw_tag" | xargs)
+            [ -z "$tag" ] && continue
+            echo "=== Mirroring ${SOURCE_REPO}@${tag} -> ${GITHUB_REPOSITORY}@${tag} ==="
+            dir="${RUNNER_TEMP}/mirror-${tag}"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            gh release download "$tag" -R "$SOURCE_REPO" -D "$dir" --clobber
+            ls -lh "$dir"
+            if [ -f "$dir/SHA256SUMS" ]; then
+              echo "Verifying SHA256SUMS for ${tag}..."
+              (cd "$dir" && sha256sum -c SHA256SUMS)
+            fi
+            if ! gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create "$tag" \
+                -R "$GITHUB_REPOSITORY" \
+                --target "$GITHUB_SHA" \
+                --title "${tag} (fork immutable mirror)" \
+                --notes "Immutable mirror of ${SOURCE_REPO}@${tag} for self-maintained builds."
+            fi
+            shopt -s nullglob
+            files=("$dir"/*)
+            [ ${#files[@]} -gt 0 ] || { echo "No assets downloaded for ${tag}" >&2; exit 1; }
+            gh release upload "$tag" -R "$GITHUB_REPOSITORY" "${files[@]}" --clobber
+            rm -rf "$dir"
+          done
+      - name: Verify deploy/payload.json assets exist on target repo
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          with open("deploy/payload.json", encoding="utf-8") as f:
+              data = json.load(f)
+
+          needed = {}
+          def add(tag, asset, size):
+              needed.setdefault(tag, {})[asset] = size
+
+          default_tag = data["release"]
+          for entry in data.get("files", []):
+              add(entry.get("release", default_tag), entry["asset"], entry.get("size"))
+
+          crag_tag = data.get("crag_release")
+          for entry in data.get("crag_files", []):
+              add(entry.get("release", crag_tag), entry["asset"], entry.get("size"))
+
+          deb = data.get("crag_debian13_release") or {}
+          if deb:
+              t = deb["tag"]
+              for name, meta in (deb.get("assets") or {}).items():
+                  add(t, name, meta.get("size"))
+              ck = deb.get("custom_kernel") or {}
+              if ck:
+                  ct = ck.get("tag", t)
+                  for name, meta in (ck.get("assets") or {}).items():
+                      add(ct, name, meta.get("size"))
+
+          errors = []
+          for tag, assets in needed.items():
+              out = subprocess.check_output(
+                  ["gh", "release", "view", tag, "-R", repo, "--json", "assets"],
+                  text=True,
+              )
+              actual = {a["name"]: a["size"] for a in json.loads(out)["assets"]}
+              for name, expected_size in assets.items():
+                  if name not in actual:
+                      errors.append(f"MISSING {tag}/{name}")
+                  elif expected_size is not None and actual[name] != expected_size:
+                      errors.append(f"SIZE MISMATCH {tag}/{name}: expected {expected_size}, got {actual[name]}")
+              print(f"OK {tag}: verified {len(assets)} pinned assets")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          PY

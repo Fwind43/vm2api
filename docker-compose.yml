@@ -127,7 +127,7 @@ services:
       start_period: 5s
 
   vm2api:
-    image: ${VM2API_IMAGE:-ghcr.io/dofastted/vm2api}:${VM2API_IMAGE_TAG:-latest}
+    image: ${VM2API_IMAGE:-ghcr.io/fwind43/vm2api}:${VM2API_IMAGE_TAG:-latest}
     container_name: ${VM2API_CONTAINER_NAME:-vm2api}
     restart: unless-stopped
     init: true

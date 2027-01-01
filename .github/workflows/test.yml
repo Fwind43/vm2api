@@ -4,7 +4,7 @@ name: ci
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, main]
   pull_request:
     branches: [dev, main]
   workflow_dispatch:
@@ -36,7 +36,7 @@ jobs:
       rust_scheduler: ${{ inputs.full || steps.rust_fp.outputs.rust_required == 'true' }}
       # PR caches are scoped to one merge ref. Only seed them for workflow changes
       # so a rerun can measure warm caches without writing three copies per PR.
-      rust_cache_write: ${{ github.ref == 'refs/heads/dev' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
+      rust_cache_write: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || contains(fromJSON(steps.filter.outputs.rust_scheduler_files || '[]'), '.github/workflows/test.yml') }}
       base_sha: ${{ steps.base.outputs.sha }}
       can_stamp: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       rust_core_fp: ${{ steps.rust_fp.outputs.rust_core_fp }}
