@@ -387,3 +387,38 @@ pub(super) async fn release_403_from_a_stale_lease_still_bans() {
 
     assert!(permanently_banned(&eng));
 }
+
+/// Public staleness helper used by gateway pre-commit auth-dead suppression must honor the
+/// exact same rotation provenance, clock, and boundary guards as internal auth_dead locking.
+pub(super) fn stale_claude_credential_attempt_matches_rotation_guards() {
+    let clock = Arc::new(ManualClock::new(T0));
+    let eng = engine(clock.clone());
+
+    // No rotation reported yet -> never stale.
+    assert!(!eng.is_stale_claude_credential_attempt(NODE, Some(T0), T0));
+    // Missing attempt_started_at_ms -> never stale (fail closed).
+    assert!(!eng.is_stale_claude_credential_attempt(NODE, None, T0));
+
+    // Data-plane rotation timestamp is untrusted -> never stale.
+    clock.set(ROTATED_AT);
+    rotation(&eng, TelemetrySource::DataPlane, ROTATED_AT);
+    assert!(!eng.is_stale_claude_credential_attempt(NODE, Some(T0), ROTATED_AT));
+
+    // Control-plane rotation in the future is ignored -> never stale.
+    rotation(&eng, TelemetrySource::ControlPlane, ROTATED_AT + 5_000);
+    assert!(!eng.is_stale_claude_credential_attempt(NODE, Some(T0), ROTATED_AT));
+
+    // Trusted control-plane rotation at or before now: strictly earlier attempt is stale;
+    // at-or-after attempts are current.
+    rotation(&eng, TelemetrySource::ControlPlane, ROTATED_AT);
+    let now = ROTATED_AT + 1_000;
+    clock.set(now);
+    assert!(eng.is_stale_claude_credential_attempt(NODE, Some(T0), now));
+    assert!(eng.is_stale_claude_credential_attempt(NODE, Some(ROTATED_AT - 1), now));
+    assert!(!eng.is_stale_claude_credential_attempt(NODE, Some(ROTATED_AT), now));
+    assert!(!eng.is_stale_claude_credential_attempt(NODE, Some(ROTATED_AT + 1), now));
+    assert!(!eng.is_stale_claude_credential_attempt(NODE, None, now));
+
+    // Non-existent / non-Claude node is never treated as stale.
+    assert!(!eng.is_stale_claude_credential_attempt("gemini_env:g-01", Some(T0), now));
+}

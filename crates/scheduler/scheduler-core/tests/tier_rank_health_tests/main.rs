@@ -718,6 +718,11 @@ async fn release_403_from_a_stale_lease_still_bans() {
     oauth_rotation::release_403_from_a_stale_lease_still_bans().await;
 }
 
+#[test]
+fn stale_claude_credential_attempt_matches_rotation_guards() {
+    oauth_rotation::stale_claude_credential_attempt_matches_rotation_guards();
+}
+
 #[tokio::test]
 async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {
     gemini_pool_and_quota::gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck()

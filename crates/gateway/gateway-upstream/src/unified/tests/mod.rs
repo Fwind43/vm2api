@@ -573,3 +573,8 @@ async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_exempt() {
 async fn home_path_unify_e2e_six_bug_regressions() {
     caller_paths_4806::home_path_unify_e2e_six_bug_regressions().await;
 }
+
+#[test]
+fn pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fresh_and_403_fire() {
+    failover_and_routing::pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fresh_and_403_fire();
+}

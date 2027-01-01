@@ -4662,3 +4662,175 @@ pub(super) async fn upstream_refusals_pause_the_account_only_when_switched_on() 
         server.abort();
     }
 }
+
+pub(super) fn pre_commit_stale_claude_401_permanent_ban_is_suppressed_while_fresh_and_403_fire() {
+    use std::sync::Mutex;
+
+    let eng = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+    let stale_401 = NodeKey::from("claude_vm:stale-401-perm");
+    let fresh_401 = NodeKey::from("claude_vm:fresh-401-perm");
+    let stale_403 = NodeKey::from("claude_vm:stale-403-perm");
+    let none_ts_401 = NodeKey::from("claude_vm:none-ts-401-perm");
+
+    let mk_node = |key: &NodeKey| scheduler_proto::NodeRegistration {
+        node_key: key.clone(),
+        provider: scheduler_proto::Provider::Claude,
+        weight: 100,
+        tier: 1,
+        max_inflight: 4,
+        schedulable: true,
+        unschedulable_reason: None,
+        tier_rank: None,
+        effective_weight: None,
+        sub_weight: None,
+        slot_id: None,
+        group_id: None,
+        account_id: None,
+        routing_tags: vec![],
+        use_gemini_model_test: false,
+    };
+
+    eng.bootstrap(scheduler_proto::BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-stale-401"),
+        role: scheduler_proto::Role::Leader,
+        config_version: Some(1),
+        default_tier: 1,
+        nodes: vec![
+            mk_node(&stale_401),
+            mk_node(&fresh_401),
+            mk_node(&stale_403),
+            mk_node(&none_ts_401),
+        ],
+        sessions: vec![],
+        routing_policy: None,
+        host_memory_pressure: None,
+        gemini_health_config: None,
+    });
+
+    let now_ms = eng.now_ms();
+    let rotated_at_ms = now_ms.saturating_sub(5_000);
+    let stale_attempt_ms = now_ms.saturating_sub(10_000);
+    let fresh_attempt_ms = now_ms.saturating_sub(2_000);
+
+    // Control plane records a fresh OAuth credential rotation on all four slots.
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: [&stale_401, &fresh_401, &stale_403, &none_ts_401]
+                .into_iter()
+                .map(|nk| NodeTelemetryUpdate {
+                    node_key: nk.clone(),
+                    credential_rotated_at_ms: Some(Some(rotated_at_ms)),
+                    ..Default::default()
+                })
+                .collect(),
+        },
+    );
+
+    let fired_hooks: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let fired_clone = fired_hooks.clone();
+    let hook: crate::failover::ClaudeAuthDeadHook = Arc::new(move |nk, reason| {
+        fired_clone
+            .lock()
+            .unwrap()
+            .push((nk.as_str().to_owned(), reason.to_owned()));
+    });
+
+    let mk_pending = |status: u16, reason: &str| PendingAttemptFailure {
+        canonical: CanonicalStreamError {
+            kind: StreamErrorKind::Auth,
+            message: "OAuth token has been revoked.".to_owned(),
+            status,
+            retryable: true,
+            is_context_length_exceeded: false,
+        },
+        error_class: ErrorClass::PermanentBan,
+        scheduler_signature: Some(CompactString::const_new("oauth_revoked")),
+        retry_after_sec: None,
+        client_retry_after_sec: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        retry_same_account: false,
+        wording_only_ban: false,
+        upstream_reason: None,
+        action_url: None,
+        html_or_edge_403: false,
+        quota_exhausted_confirmed: None,
+        auth_dead: true,
+        auth_dead_reason: Some(CompactString::from(reason)),
+    };
+
+    // 1) Pre-rotation 401 ("OAuth token has been revoked" -> permanent_ban) must be ignored:
+    //    no unschedulable telemetry, no claude_auth_dead_hook.
+    push_pre_commit_auth_dead_telemetry_with_hook(
+        &eng,
+        &stale_401,
+        &mk_pending(401, "permanent_ban"),
+        Some(stale_attempt_ms),
+        Some(&hook),
+    );
+    // 2) Post-rotation 401 must still mark unschedulable and fire the hook.
+    push_pre_commit_auth_dead_telemetry_with_hook(
+        &eng,
+        &fresh_401,
+        &mk_pending(401, "permanent_ban"),
+        Some(fresh_attempt_ms),
+        Some(&hook),
+    );
+    // 3) Pre-rotation 403 account ban must NOT be suppressed.
+    push_pre_commit_auth_dead_telemetry_with_hook(
+        &eng,
+        &stale_403,
+        &mk_pending(403, "permanent_ban"),
+        Some(stale_attempt_ms),
+        Some(&hook),
+    );
+    // 4) Missing attempt_started_at_ms must fail closed and still apply.
+    push_pre_commit_auth_dead_telemetry_with_hook(
+        &eng,
+        &none_ts_401,
+        &mk_pending(401, "permanent_ban"),
+        None,
+        Some(&hook),
+    );
+
+    let snap = eng.live_snapshot();
+    let find = |key: &NodeKey| {
+        snap.nodes
+            .iter()
+            .find(|n| &n.node_key == key)
+            .expect("node in snapshot")
+    };
+
+    assert!(find(&stale_401).schedulable);
+    assert_eq!(find(&stale_401).unschedulable_reason, None);
+
+    assert!(!find(&fresh_401).schedulable);
+    assert_eq!(
+        find(&fresh_401).unschedulable_reason.as_deref(),
+        Some("permanent_ban")
+    );
+
+    assert!(!find(&stale_403).schedulable);
+    assert_eq!(
+        find(&stale_403).unschedulable_reason.as_deref(),
+        Some("permanent_ban")
+    );
+
+    assert!(!find(&none_ts_401).schedulable);
+    assert_eq!(
+        find(&none_ts_401).unschedulable_reason.as_deref(),
+        Some("permanent_ban")
+    );
+
+    let hooks = fired_hooks.lock().unwrap().clone();
+    assert_eq!(
+        hooks,
+        vec![
+            (fresh_401.as_str().to_owned(), "permanent_ban".to_owned()),
+            (stale_403.as_str().to_owned(), "permanent_ban".to_owned()),
+            (none_ts_401.as_str().to_owned(), "permanent_ban".to_owned()),
+        ]
+    );
+}

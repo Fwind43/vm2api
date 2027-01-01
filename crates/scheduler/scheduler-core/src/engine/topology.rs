@@ -1195,6 +1195,35 @@ impl SchedulerEngine {
     /// hard lock. The exemption only withholds a new lock; it never lifts one. Each 401 is
     /// judged by its own attempt's start time, so an attempt on the current credential still
     /// locks the node even while a stale attempt is in flight. A rotation time in the future
+    /// Returns `true` when `node_key` is a `claude_vm:` node whose OAuth
+    /// credential rotated after `attempt_started_at_ms` (and not in the future
+    /// relative to `now_ms`).
+    ///
+    /// Used both by `is_stale_auth_dead_observation` (for `auth_dead`
+    /// telemetry) and by the gateway pre-commit auth-dead guard so a 401
+    /// `"OAuth token has been revoked"` (`permanent_ban`) returned by an
+    /// in-flight attempt started before rotation neither hard-locks the
+    /// freshly rotated slot nor fires `claude_auth_dead_hook`.
+    pub fn is_stale_claude_credential_attempt(
+        &self,
+        node_key: &str,
+        attempt_started_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        if !node_key.starts_with("claude_vm:") {
+            return false;
+        }
+        let Some(started_at_ms) = attempt_started_at_ms else {
+            return false;
+        };
+        // Never hold the `nodes` shard lock while taking `NodeMutable`.
+        let Some(rt) = self.nodes.get(node_key).map(|rt| Arc::clone(&rt)) else {
+            return false;
+        };
+        let rotated_at_ms = rt.inner.lock().credential_rotated_at_ms;
+        rotated_at_ms.is_some_and(|rotated| started_at_ms < rotated && rotated <= now_ms)
+    }
+
     /// is not trusted.
     fn is_stale_auth_dead_observation(
         &self,
@@ -1205,19 +1234,10 @@ impl SchedulerEngine {
         if source != TelemetrySource::DataPlane
             || upd.schedulable != Some(false)
             || upd.unschedulable_reason.as_ref().and_then(|r| r.as_deref()) != Some("auth_dead")
-            || !upd.node_key.starts_with("claude_vm:")
         {
             return false;
         }
-        let Some(started_at_ms) = upd.attempt_started_at_ms else {
-            return false;
-        };
-        // Never hold the `nodes` shard lock while taking `NodeMutable`.
-        let Some(rt) = self.nodes.get(&upd.node_key).map(|rt| Arc::clone(&rt)) else {
-            return false;
-        };
-        let rotated_at_ms = rt.inner.lock().credential_rotated_at_ms;
-        rotated_at_ms.is_some_and(|rotated| started_at_ms < rotated && rotated <= now)
+        self.is_stale_claude_credential_attempt(&upd.node_key, upd.attempt_started_at_ms, now)
     }
 
     fn apply_telemetry_batch(

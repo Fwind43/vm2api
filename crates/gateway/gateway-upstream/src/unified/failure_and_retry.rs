@@ -697,7 +697,30 @@ pub(super) fn push_pre_commit_auth_dead_telemetry_with_hook(
         .auth_dead_reason
         .clone()
         .unwrap_or_else(|| CompactString::const_new("auth_dead"));
-    let timing = engine.classify_node_auth_dead(node_key.as_str(), engine.now_ms());
+    let now_ms = engine.now_ms();
+    // A 401 ("OAuth token has been revoked" -> PermanentBan/"permanent_ban", or
+    // AuthError/"auth_dead") from a `claude_vm:` attempt that started before the
+    // slot's latest OAuth credential rotation only reports the replaced token.
+    // Skip both pre-commit unschedulable telemetry (which would otherwise bypass
+    // `is_stale_auth_dead_observation` when reason == "permanent_ban") and
+    // `claude_auth_dead_hook`. HTTP 403 account bans remain untouched.
+    if pending.canonical.status == 401
+        && engine.is_stale_claude_credential_attempt(
+            node_key.as_str(),
+            attempt_started_at_ms,
+            now_ms,
+        )
+    {
+        tracing::info!(
+            target: "auth_dead_guard",
+            node_key = %node_key,
+            reason = %reason,
+            attempt_started_at_ms = ?attempt_started_at_ms,
+            "ignoring stale pre-commit 401 auth_dead from pre-rotation attempt"
+        );
+        return;
+    }
+    let timing = engine.classify_node_auth_dead(node_key.as_str(), now_ms);
     tracing::warn!(
         target: "auth_dead_guard",
         node_key = %node_key,
